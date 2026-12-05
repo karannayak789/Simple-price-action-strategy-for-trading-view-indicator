@@ -203,4 +203,17 @@ if showTable and barstate.islast
     table.cell(statsTable, 1, 3, str.tostring(tp2Wins) + " (" + str.tostring(tp2WinRate, "#.#") + "%)", text_color=color.lime, text_size=size.small)
 
     table.cell(statsTable, 0, 4, "Full Losses (❌)", text_color=color.white, text_size=size.small, text_halign=text.align_left)
-    table.cell(statsTable, 1, 4, str.tostring(
+        table.cell(statsTable, 1, 4, str.tostring(fullLosses), text_color=color.red, text_size=size.small)
+
+    table.cell(statsTable, 0, 5, "Win Rate (TP1+)",  text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(statsTable, 1, 5, str.tostring(tp1WinRate, "#.##") + "%", text_color=perfColor, text_size=size.small)
+
+    table.cell(statsTable, 0, 6, "Net R (50/50)",    text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(statsTable, 1, 6, (netR >= 0 ? "+" : "") + str.tostring(netR, "#.#") + "R", text_color=perfColor, text_size=size.small)
+
+// --- Alerts ---
+alertcondition(newBuy,  title="Price Action Buy",  message="BUY on {{ticker}} ({{interval}})")
+alertcondition(newSell, title="Price Action Sell", message="SELL on {{ticker}} ({{interval}})")
+alertcondition(tp1Hit,  title="TP1 Hit (1:1)",     message="✅1 TP1 Hit on {{ticker}} ({{interval}})")
+alertcondition(tp2Hit,  title="TP2 Hit (1:2)",     message="✅2 TP2 Hit on {{ticker}} ({{interval}})")
+alertcondition(lossHit, title="Stop Loss Hit", 
