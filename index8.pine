@@ -1,5 +1,5 @@
 //@version=6
-indicator("Simple Price Action Indicator (Hover Levels + Active Pop-up)", overlay=true, max_labels_count=500)
+indicator("Simple Price Action Indicator (Clean Active Levels)", overlay=true, max_labels_count=500, max_lines_count=50)
 
 // --- Inputs ---
 emaLen       = input.int(50, "Trend EMA Length", minval=1)
@@ -62,6 +62,11 @@ var float activeRisk  = na
 var bool  tp1Reached  = false
 var label activeLabel = na
 
+// Active Order Level Lines (Deleted when trade closes)
+var line slLine  = na
+var line tp1Line = na
+var line tp2Line = na
+
 // Accuracy Counters
 var int   totalTrades = 0
 var int   tp1Wins     = 0
@@ -97,6 +102,12 @@ if pos == 1
             tp1Wins    += 1
             netR       += useBE ? (0.5 * tp1Ratio) : (0.5 * tp1Ratio - 0.5)
             archiveLabel(activeLabel, "BUY ✅1 🛡️", color.green)
+        line.delete(slLine)
+        line.delete(tp1Line)
+        line.delete(tp2Line)
+        slLine      := na
+        tp1Line     := na
+        tp2Line     := na
         pos         := 0
         tp1Reached  := false
         activeLabel := na
@@ -107,6 +118,12 @@ if pos == 1
         tp2Hit      := true
         netR        += (0.5 * tp1Ratio) + (0.5 * tp2Ratio)
         archiveLabel(activeLabel, "BUY ✅2", color.green)
+        line.delete(slLine)
+        line.delete(tp1Line)
+        line.delete(tp2Line)
+        slLine      := na
+        tp1Line     := na
+        tp2Line     := na
         pos         := 0
         tp1Reached  := false
         activeLabel := na
@@ -130,6 +147,12 @@ else if pos == -1
             tp1Wins    += 1
             netR       += useBE ? (0.5 * tp1Ratio) : (0.5 * tp1Ratio - 0.5)
             archiveLabel(activeLabel, "SELL ✅1 🛡️", color.red)
+        line.delete(slLine)
+        line.delete(tp1Line)
+        line.delete(tp2Line)
+        slLine      := na
+        tp1Line     := na
+        tp2Line     := na
         pos         := 0
         tp1Reached  := false
         activeLabel := na
@@ -140,6 +163,12 @@ else if pos == -1
         tp2Hit      := true
         netR        += (0.5 * tp1Ratio) + (0.5 * tp2Ratio)
         archiveLabel(activeLabel, "SELL ✅2", color.red)
+        line.delete(slLine)
+        line.delete(tp1Line)
+        line.delete(tp2Line)
+        slLine      := na
+        tp1Line     := na
+        tp2Line     := na
         pos         := 0
         tp1Reached  := false
         activeLabel := na
@@ -170,6 +199,10 @@ else
 
         activeLabel := label.new(bar_index, low, "⚡ LIVE BUY", tooltip=tt, style=label.style_label_up, color=color.green, textcolor=color.white, size=size.normal, yloc=yloc.belowbar)
 
+        slLine  := line.new(bar_index, slPrice,  bar_index + 1, slPrice,  color=color.red, width=2)
+        tp1Line := line.new(bar_index, tp1Price, bar_index + 1, tp1Price, color=color.new(color.teal, 10), width=1, style=line.style_dashed)
+        tp2Line := line.new(bar_index, tp2Price, bar_index + 1, tp2Price, color=color.lime, width=2)
+
     else if sellCondition and (high - close) > 0
         activeRisk := high - close
         pos        := -1
@@ -187,11 +220,24 @@ else
 
         activeLabel := label.new(bar_index, high, "⚡ LIVE SELL", tooltip=tt, style=label.style_label_down, color=color.red, textcolor=color.white, size=size.normal, yloc=yloc.abovebar)
 
-// --- Plot Active Entry, SL, TP1, and TP2 Lines ---
-plot(pos != 0 ? entryPrice : na, color=color.gray,                style=plot.style_linebr, linewidth=1, title="Entry Price")
-plot(pos != 0 ? slPrice    : na, color=color.red,                 style=plot.style_linebr, linewidth=2, title="Stop Loss")
-plot(pos != 0 ? tp1Price   : na, color=color.new(color.teal, 10), style=plot.style_linebr, linewidth=1, title="TP1 (1:1)")
-plot(pos != 0 ? tp2Price   : na, color=color.lime,                style=plot.style_linebr, linewidth=2, title="TP2 (1:2)")
+        slLine  := line.new(bar_index, slPrice,  bar_index + 1, slPrice,  color=color.red, width=2)
+        tp1Line := line.new(bar_index, tp1Price, bar_index + 1, tp1Price, color=color.new(color.teal, 10), width=1, style=line.style_dashed)
+        tp2Line := line.new(bar_index, tp2Price, bar_index + 1, tp2Price, color=color.lime, width=2)
+
+// --- Keep Active SL, TP1, and TP2 Lines Extended to Current Bar ---
+if pos != 0
+    endBar = barstate.islast ? bar_index + 2 : bar_index
+    if not na(slLine)
+        line.set_x2(slLine, endBar)
+        line.set_y1(slLine, slPrice)
+        line.set_y2(slLine, slPrice)
+    if not na(tp1Line)
+        line.set_x2(tp1Line, endBar)
+    if not na(tp2Line)
+        line.set_x2(tp2Line, endBar)
+
+// --- Plot Entry Price (Kept for both old & active orders) ---
+plot(pos != 0 ? entryPrice : na, color=color.gray, style=plot.style_linebr, linewidth=1, title="Entry Price")
 
 // --- Active Order Pop-up Banner (Bottom Center) ---
 var table popupTable = table.new(position.bottom_center, 6, 2, bgcolor=color.new(#131722, 5), border_width=2, border_color=color.yellow)
