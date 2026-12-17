@@ -1,0 +1,299 @@
+//@version=6
+indicator("Simple Price Action Indicator (High-Surety + Liquidity TP2/TP3)", overlay=true, max_labels_count=500, max_lines_count=50)
+
+// --- Inputs ---
+emaLen       = input.int(50, "Trend EMA Length", minval=1)
+pivotLen     = input.int(5, "Liquidity / S&R Pivot Lookback", minval=2)
+minSurety    = input.int(3, "Minimum Surety to Enter (1-4)", minval=1, maxval=4)
+
+tp1Ratio     = input.float(1.0, "TP1 Risk:Reward Ratio", minval=0.5, step=0.5)
+fbTp2Ratio   = input.float(2.0, "Fallback TP2 Ratio (if no Liquidity)", minval=1.0, step=0.5)
+fbTp3Ratio   = input.float(3.0, "Fallback TP3 Ratio (if no Liquidity)", minval=1.5, step=0.5)
+maxTp2R      = input.float(3.0, "Max Achievable TP2 Cap (R)", minval=1.5, step=0.5)
+maxTp3R      = input.float(5.0, "Max Achievable TP3 Cap (R)", minval=2.0, step=0.5)
+
+tp1PctIn     = input.int(30, "TP1 Position Book (%)", minval=10, maxval=80, step=5)
+tp2PctIn     = input.int(40, "TP2 Position Book (%)", minval=10, maxval=80, step=5)
+beMode       = input.string("After TP1", "Move SL to Breakeven", options=["After TP1", "After TP2", "Off"])
+
+maxLiqLevels = input.int(30, "Max Stored Liquidity Levels", minval=5, maxval=100)
+useTrend     = input.bool(true, "Filter Signals with EMA Trend")
+showSR       = input.bool(true, "Show Support & Resistance Levels")
+showEngulf   = input.bool(true, "Show Engulfing Signals")
+showPinBar   = input.bool(true, "Show Pin Bar Signals")
+showPopup    = input.bool(true, "Show Active Order Pop-up Banner")
+dimOldOrders = input.bool(true, "Fade & Shrink Old Orders")
+showTable    = input.bool(true, "Show Accuracy Panel")
+tablePosIn   = input.string("Top Right", "Panel Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"])
+
+// Position weights (clamped so total always equals 100%)
+w1 = tp1PctIn / 100.0
+w2 = math.min(tp2PctIn, 100 - tp1PctIn) / 100.0
+w3 = math.max(0.0, 1.0 - w1 - w2)
+
+// --- Global Indicators ---
+emaLine = ta.ema(close, emaLen)
+atrVal  = ta.atr(14)
+avgVol  = ta.sma(volume, 20)
+body    = math.abs(close - open)
+avgBody = ta.sma(body, 14)
+
+plot(emaLine, color=color.orange, linewidth=2, title="Trend EMA")
+
+uptrend   = close > emaLine
+downtrend = close < emaLine
+
+// --- Support, Resistance & Liquidity Pools (Swing Highs / Lows) ---
+ph = ta.pivothigh(high, pivotLen, pivotLen)
+pl = ta.pivotlow(low, pivotLen, pivotLen)
+
+var float lastRes = na
+var float lastSup = na
+
+var array<float> bslLevels = array.new<float>()
+var array<float> sslLevels = array.new<float>()
+
+if not na(ph)
+    lastRes := ph
+    array.push(bslLevels, ph)
+    if array.size(bslLevels) > maxLiqLevels
+        array.shift(bslLevels)
+
+if not na(pl)
+    lastSup := pl
+    array.push(sslLevels, pl)
+    if array.size(sslLevels) > maxLiqLevels
+        array.shift(sslLevels)
+
+// Remove swept liquidity levels
+if array.size(bslLevels) > 0
+    for i = array.size(bslLevels) - 1 to 0
+        if high >= array.get(bslLevels, i)
+            array.remove(bslLevels, i)
+
+if array.size(sslLevels) > 0
+    for i = array.size(sslLevels) - 1 to 0
+        if low <= array.get(sslLevels, i)
+            array.remove(sslLevels, i)
+
+plot(showSR ? lastRes : na, color=color.new(color.red, 30), style=plot.style_stepline, linewidth=1, title="Resistance")
+plot(showSR ? lastSup : na, color=color.new(color.green, 30), style=plot.style_stepline, linewidth=1, title="Support")
+
+findNextBSL(float minPrice, float maxPrice) =>
+    float nearest = na
+    if array.size(bslLevels) > 0
+        for i = 0 to array.size(bslLevels) - 1
+            lvl = array.get(bslLevels, i)
+            if lvl > minPrice and lvl <= maxPrice
+                if na(nearest) or lvl < nearest
+                    nearest := lvl
+    nearest
+
+findNextSSL(float maxPrice, float minPrice) =>
+    float nearest = na
+    if array.size(sslLevels) > 0
+        for i = 0 to array.size(sslLevels) - 1
+            lvl = array.get(sslLevels, i)
+            if lvl < maxPrice and lvl >= minPrice
+                if na(nearest) or lvl > nearest
+                    nearest := lvl
+    nearest
+
+// --- Candlestick Calculations & Surety Scoring (1 to 4) ---
+upperWick = high - math.max(close, open)
+lowerWick = math.min(close, open) - low
+
+bullEngulf = close > open and close[1] < open[1] and close >= open[1] and open <= close[1]
+bearEngulf = close < open and close[1] > open[1] and close <= open[1] and open >= close[1]
+
+bullPin = lowerWick > (body * 2) and upperWick < body and body > 0
+bearPin = upperWick > (body * 2) and lowerWick < body and body > 0
+
+buyCondition  = ((showEngulf and bullEngulf) or (showPinBar and bullPin)) and (not useTrend or uptrend)
+sellCondition = ((showEngulf and bearEngulf) or (showPinBar and bearPin)) and (not useTrend or downtrend)
+
+// Surety Score: 1 (Base Pattern) + 1 (Strong Body) + 1 (Near S/R) + 1 (Above-Avg Volume)
+hasHighVol = not na(volume) and not na(avgVol) and volume > avgVol
+nearSup    = not na(lastSup) and math.abs(low - lastSup) <= atrVal
+nearRes    = not na(lastRes) and math.abs(high - lastRes) <= atrVal
+
+buySurety  = buyCondition  ? (1 + (body > avgBody ? 1 : 0) + (nearSup ? 1 : 0) + (hasHighVol ? 1 : 0)) : 0
+sellSurety = sellCondition ? (1 + (body > avgBody ? 1 : 0) + (nearRes ? 1 : 0) + (hasHighVol ? 1 : 0)) : 0
+
+// --- Trade & TP1 / TP2 / TP3 Tracking ---
+var int   pos          = 0      // 0 = flat, 1 = long, -1 = short
+var int   activeSurety = 0
+var float entryPrice   = na
+var float slPrice      = na
+var float tp1Price     = na
+var float tp2Price     = na
+var float tp3Price     = na
+var float activeRisk   = na
+var bool  tp1Reached   = false
+var bool  tp2Reached   = false
+var bool  beActive     = false
+var label activeLabel  = na
+
+// Active Order Level Lines (Deleted when trade closes)
+var line slLine  = na
+var line tp1Line = na
+var line tp2Line = na
+var line tp3Line = na
+
+// Accuracy Counters
+var int   totalTrades = 0
+var int   tp1Wins     = 0
+var int   tp2Wins     = 0
+var int   tp3Wins     = 0
+var int   fullLosses  = 0
+var float netR        = 0.0
+
+bool newBuy         = false
+bool newSell        = false
+bool highSuretyNext = false
+bool tp1Hit         = false
+bool tp2Hit         = false
+bool tp3Hit         = false
+bool lossHit        = false
+
+archiveLabel(label lbl, string closedText, color baseColor) =>
+    if not na(lbl)
+        label.set_text(lbl, closedText)
+        if dimOldOrders
+            label.set_size(lbl, size.tiny)
+            label.set_color(lbl, color.new(baseColor, 70))
+            label.set_textcolor(lbl, color.new(color.white, 30))
+
+clearActiveLines() =>
+    line.delete(slLine)
+    line.delete(tp1Line)
+    line.delete(tp2Line)
+    line.delete(tp3Line)
+
+// Check active trade (SL checked first for conservative testing)
+if pos == 1
+    tp2R = activeRisk > 0 ? (tp2Price - entryPrice) / activeRisk : fbTp2Ratio
+    tp3R = activeRisk > 0 ? (tp3Price - entryPrice) / activeRisk : fbTp3Ratio
+
+    if low <= slPrice
+        totalTrades += 1
+        if not tp1Reached
+            lossHit    := true
+            fullLosses += 1
+            netR       -= 1.0
+            archiveLabel(activeLabel, "BUY ❌", color.gray)
+        else if not tp2Reached
+            tp1Wins    += 1
+            netR       += beActive ? (w1 * tp1Ratio) : (w1 * tp1Ratio - (1.0 - w1))
+            archiveLabel(activeLabel, beActive ? "BUY ✅1 🛡️" : "BUY ✅1", color.green)
+        else
+            tp1Wins    += 1
+            tp2Wins    += 1
+            netR       += beActive ? (w1 * tp1Ratio + w2 * tp2R) : (w1 * tp1Ratio + w2 * tp2R - w3)
+            archiveLabel(activeLabel, beActive ? "BUY ✅2 🛡️" : "BUY ✅2", color.green)
+        clearActiveLines()
+        slLine       := na
+        tp1Line      := na
+        tp2Line      := na
+        tp3Line      := na
+        pos          := 0
+        activeSurety := 0
+        tp1Reached   := false
+        tp2Reached   := false
+        beActive     := false
+        activeLabel  := na
+    else if high >= tp3Price
+        totalTrades += 1
+        tp1Wins     += 1
+        tp2Wins     += 1
+        tp3Wins     += 1
+        tp3Hit      := true
+        netR        += (w1 * tp1Ratio) + (w2 * tp2R) + (w3 * tp3R)
+        archiveLabel(activeLabel, "BUY ✅3", color.green)
+        clearActiveLines()
+        slLine       := na
+        tp1Line      := na
+        tp2Line      := na
+        tp3Line      := na
+        pos          := 0
+        activeSurety := 0
+        tp1Reached   := false
+        tp2Reached   := false
+        beActive     := false
+        activeLabel  := na
+    else if not tp2Reached and high >= tp2Price
+        tp1Reached := true
+        tp2Reached := true
+        tp2Hit     := true
+        if not na(activeLabel)
+            label.set_text(activeLabel, "⚡ LIVE BUY ✅2")
+        if beMode == "After TP1" or beMode == "After TP2"
+            slPrice  := entryPrice
+            beActive := true
+    else if not tp1Reached and high >= tp1Price
+        tp1Reached := true
+        tp1Hit     := true
+        if not na(activeLabel)
+            label.set_text(activeLabel, "⚡ LIVE BUY ✅1")
+        if beMode == "After TP1"
+            slPrice  := entryPrice
+            beActive := true
+
+else if pos == -1
+    tp2R = activeRisk > 0 ? (entryPrice - tp2Price) / activeRisk : fbTp2Ratio
+    tp3R = activeRisk > 0 ? (entryPrice - tp3Price) / activeRisk : fbTp3Ratio
+
+    if high >= slPrice
+        totalTrades += 1
+        if not tp1Reached
+            lossHit    := true
+            fullLosses += 1
+            netR       -= 1.0
+            archiveLabel(activeLabel, "SELL ❌", color.gray)
+        else if not tp2Reached
+            tp1Wins    += 1
+            netR       += beActive ? (w1 * tp1Ratio) : (w1 * tp1Ratio - (1.0 - w1))
+            archiveLabel(activeLabel, beActive ? "SELL ✅1 🛡️" : "SELL ✅1", color.red)
+        else
+            tp1Wins    += 1
+            tp2Wins    += 1
+            netR       += beActive ? (w1 * tp1Ratio + w2 * tp2R) : (w1 * tp1Ratio + w2 * tp2R - w3)
+            archiveLabel(activeLabel, beActive ? "SELL ✅2 🛡️" : "SELL ✅2", color.red)
+        clearActiveLines()
+        slLine       := na
+        tp1Line      := na
+        tp2Line      := na
+        tp3Line      := na
+        pos          := 0
+        activeSurety := 0
+        tp1Reached   := false
+        tp2Reached   := false
+        beActive     := false
+        activeLabel  := na
+    else if low <= tp3Price
+        totalTrades += 1
+        tp1Wins     += 1
+        tp2Wins     += 1
+        tp3Wins     += 1
+        tp3Hit      := true
+        netR        += (w1 * tp1Ratio) + (w2 * tp2R) + (w3 * tp3R)
+        archiveLabel(activeLabel, "SELL ✅3", color.red)
+        clearActiveLines()
+        slLine       := na
+        tp1Line      := na
+        tp2Line      := na
+        tp3Line      := na
+        pos          := 0
+        activeSurety := 0
+        tp1Reached   := false
+        tp2Reached   := false
+        beActive     := false
+        activeLabel  := na
+    else if not tp2Reached and low <= tp2Price
+        tp1Reached := true
+        tp2Reached := true
+        tp2Hit     := true
+        if not na(activeLabel)
+            label.set_text(activeLabel, "⚡ LIVE SELL ✅2")
+        if beMode == "After TP1" or beMode == "After TP2"
+            slPrice  := entryPrice
