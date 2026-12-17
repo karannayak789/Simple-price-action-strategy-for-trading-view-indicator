@@ -1,0 +1,386 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © karankrnayak143 (Upgraded with Surety Filter, TP3 Splits & Delayed BE)
+
+//@version=6
+
+indicator("Simple Price Action Indicator v2 (Filtered + TP3)", overlay=true, max_labels_count=500, max_lines_count=50)
+
+// --- Trend & S/R Inputs ---
+emaLen       = input.int(50, "Trend EMA Length", minval=1, group="Trend & Structure")
+useTrend     = input.bool(true, "Filter Signals with EMA Trend", group="Trend & Structure")
+pivotLen     = input.int(5, "Support/Resistance Pivot Lookback", minval=2, group="Trend & Structure")
+showSR       = input.bool(true, "Show Support & Resistance Levels", group="Trend & Structure")
+
+// --- Chop & Surety Score Filter Inputs ---
+minSurety    = input.int(3, "Min Surety Score (0–4)", minval=0, maxval=4, group="Chop & Surety Filter", tooltip="1: HTF EMA, 2: Volume > Avg, 3: ADX Trend, 4: Candle Range > 0.5 ATR")
+htfTf        = input.timeframe("60", "Higher Timeframe (HTF)", group="Chop & Surety Filter")
+htfEmaLen    = input.int(50, "HTF EMA Length", minval=1, group="Chop & Surety Filter")
+volLen       = input.int(20, "Volume SMA Length", minval=5, group="Chop & Surety Filter")
+volMult      = input.float(1.0, "Min Volume Multiplier", minval=0.5, step=0.1, group="Chop & Surety Filter")
+adxThresh    = input.float(20.0, "Min ADX (Trend Strength)", minval=10.0, step=1.0, group="Chop & Surety Filter")
+
+// --- Risk, TP3 & Delayed BE Inputs ---
+tp1Ratio     = input.float(1.0, "TP1 Risk:Reward Ratio", minval=0.5, step=0.5, group="Targets & Risk")
+tp2Ratio     = input.float(2.0, "TP2 Risk:Reward Ratio", minval=1.0, step=0.5, group="Targets & Risk")
+tp3Ratio     = input.float(3.0, "TP3 Risk:Reward Ratio", minval=1.5, step=0.5, group="Targets & Risk")
+splitMode    = input.string("50 / 25 / 25", "TP1 / TP2 / TP3 Split", options=["50 / 25 / 25", "30 / 40 / 30"], group="Targets & Risk")
+useBE        = input.bool(true, "Enable Delayed Breakeven", group="Targets & Risk")
+beTriggerR   = input.float(1.5, "Move SL to BE After (R)", minval=0.5, step=0.1, group="Targets & Risk")
+beBufferR    = input.float(0.0, "BE Buffer (R, e.g. -0.2 for room)", step=0.1, group="Targets & Risk")
+
+// --- Signal & Visual Inputs ---
+showEngulf   = input.bool(true, "Show Engulfing Signals", group="Signals & Display")
+showPinBar   = input.bool(true, "Show Pin Bar Signals", group="Signals & Display")
+showPopup    = input.bool(true, "Show Active Order Pop-up Banner", group="Signals & Display")
+dimOldOrders = input.bool(true, "Fade & Shrink Old Orders", group="Signals & Display")
+showTable    = input.bool(true, "Show Accuracy Panel", group="Signals & Display")
+tablePosIn   = input.string("Top Right", "Panel Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group="Signals & Display")
+
+// --- Split Weights ---
+w1 = splitMode == "50 / 25 / 25" ? 0.50 : 0.30
+w2 = splitMode == "50 / 25 / 25" ? 0.25 : 0.40
+w3 = splitMode == "50 / 25 / 25" ? 0.25 : 0.30
+
+// --- Trend & HTF Filters ---
+emaLine = ta.ema(close, emaLen)
+plot(emaLine, color=color.orange, linewidth=2, title="Trend EMA")
+
+htfEma = request.security(syminfo.tickerid, htfTf, ta.ema(close, htfEmaLen), lookahead=barmerge.lookahead_off)
+
+uptrend   = close > emaLine
+downtrend = close < emaLine
+
+// --- Chop Filter Components ---
+volSma      = ta.sma(volume, volLen)
+volOk       = volume >= (volSma * volMult)
+[_, _, adx] = ta.dmi(14, 14)
+adxOk       = adx >= adxThresh
+atrVal      = ta.atr(14)
+rangeOk     = (high - low) >= (atrVal * 0.5)
+
+buySurety  = (close > htfEma ? 1 : 0) + (volOk ? 1 : 0) + (adxOk ? 1 : 0) + (rangeOk ? 1 : 0)
+sellSurety = (close < htfEma ? 1 : 0) + (volOk ? 1 : 0) + (adxOk ? 1 : 0) + (rangeOk ? 1 : 0)
+
+// --- Support & Resistance (Swing Highs / Lows) ---
+ph = ta.pivothigh(high, pivotLen, pivotLen)
+pl = ta.pivotlow(low, pivotLen, pivotLen)
+
+var float lastRes = na
+var float lastSup = na
+
+if not na(ph)
+    lastRes := ph
+if not na(pl)
+    lastSup := pl
+
+plot(showSR ? lastRes : na, color=color.new(color.red, 30), style=plot.style_stepline, linewidth=1, title="Resistance")
+plot(showSR ? lastSup : na, color=color.new(color.green, 30), style=plot.style_stepline, linewidth=1, title="Support")
+
+// --- Candlestick Calculations ---
+body      = math.abs(close - open)
+upperWick = high - math.max(close, open)
+lowerWick = math.min(close, open) - low
+
+bullEngulf = close > open and close[1] < open[1] and close >= open[1] and open <= close[1]
+bearEngulf = close < open and close[1] > open[1] and close <= open[1] and open >= close[1]
+
+bullPin = lowerWick > (body * 2) and upperWick < body and body > 0
+bearPin = upperWick > (body * 2) and lowerWick < body and body > 0
+
+buyCondition  = ((showEngulf and bullEngulf) or (showPinBar and bullPin)) and (not useTrend or uptrend) and (buySurety >= minSurety)
+sellCondition = ((showEngulf and bearEngulf) or (showPinBar and bearPin)) and (not useTrend or downtrend) and (sellSurety >= minSurety)
+
+// --- Trade & TP1 / TP2 / TP3 Tracking ---
+var int   pos         = 0      // 0 = flat, 1 = long, -1 = short
+var float entryPrice  = na
+var float slPrice     = na
+var float tp1Price    = na
+var float tp2Price    = na
+var float tp3Price    = na
+var float activeRisk  = na
+var bool  tp1Reached  = false
+var bool  tp2Reached  = false
+var bool  beMoved     = false
+var label activeLabel = na
+
+// Active Order Level Lines
+var line slLine  = na
+var line tp1Line = na
+var line tp2Line = na
+var line tp3Line = na
+
+// Accuracy Counters
+var int   totalTrades = 0
+var int   tp1Wins     = 0
+var int   tp2Wins     = 0
+var int   tp3Wins     = 0
+var int   fullLosses  = 0
+var float netR        = 0.0
+
+bool newBuy  = false
+bool newSell = false
+bool tp1Hit  = false
+bool tp2Hit  = false
+bool tp3Hit  = false
+bool lossHit = false
+
+archiveLabel(label lbl, string closedText, color baseColor) =>
+    if not na(lbl)
+        label.set_text(lbl, closedText)
+        if dimOldOrders
+            label.set_size(lbl, size.tiny)
+            label.set_color(lbl, color.new(baseColor, 70))
+            label.set_textcolor(lbl, color.new(color.white, 30))
+
+clearLines() =>
+    line.delete(slLine)
+    line.delete(tp1Line)
+    line.delete(tp2Line)
+    line.delete(tp3Line)
+
+// Check active trade (SL checked first for conservative testing)
+if pos == 1
+    if low <= slPrice
+        totalTrades += 1
+        slExitR = activeRisk > 0 ? (slPrice - entryPrice) / activeRisk : -1.0
+        if not tp1Reached
+            lossHit    := true
+            fullLosses += 1
+            netR       += slExitR
+            archiveLabel(activeLabel, "BUY ❌", color.gray)
+        else if not tp2Reached
+            tp1Wins    += 1
+            netR       += (w1 * tp1Ratio) + ((w2 + w3) * slExitR)
+            archiveLabel(activeLabel, beMoved ? "BUY ✅1 🛡️" : "BUY ✅1", color.green)
+        else
+            tp1Wins    += 1
+            tp2Wins    += 1
+            netR       += (w1 * tp1Ratio) + (w2 * tp2Ratio) + (w3 * slExitR)
+            archiveLabel(activeLabel, beMoved ? "BUY ✅2 🛡️" : "BUY ✅2", color.green)
+        clearLines()
+        slLine := na, tp1Line := na, tp2Line := na, tp3Line := na
+        pos := 0, tp1Reached := false, tp2Reached := false, beMoved := false, activeLabel := na
+    else if high >= tp3Price
+        totalTrades += 1
+        tp1Wins     += 1
+        tp2Wins     += 1
+        tp3Wins     += 1
+        tp3Hit      := true
+        netR        += (w1 * tp1Ratio) + (w2 * tp2Ratio) + (w3 * tp3Ratio)
+        archiveLabel(activeLabel, "BUY ✅3 🏆", color.lime)
+        clearLines()
+        slLine := na, tp1Line := na, tp2Line := na, tp3Line := na
+        pos := 0, tp1Reached := false, tp2Reached := false, beMoved := false, activeLabel := na
+    else
+        if not tp1Reached and high >= tp1Price
+            tp1Reached := true
+            tp1Hit     := true
+            if not na(activeLabel)
+                label.set_text(activeLabel, "⚡ LIVE BUY ✅1")
+        if not tp2Reached and high >= tp2Price
+            tp2Reached := true
+            tp2Hit     := true
+            if not na(activeLabel)
+                label.set_text(activeLabel, "⚡ LIVE BUY ✅2")
+        if useBE and not beMoved and high >= (entryPrice + activeRisk * beTriggerR)
+            beMoved := true
+            slPrice := entryPrice + activeRisk * beBufferR
+
+else if pos == -1
+    if high >= slPrice
+        totalTrades += 1
+        slExitR = activeRisk > 0 ? (entryPrice - slPrice) / activeRisk : -1.0
+        if not tp1Reached
+            lossHit    := true
+            fullLosses += 1
+            netR       += slExitR
+            archiveLabel(activeLabel, "SELL ❌", color.gray)
+        else if not tp2Reached
+            tp1Wins    += 1
+            netR       += (w1 * tp1Ratio) + ((w2 + w3) * slExitR)
+            archiveLabel(activeLabel, beMoved ? "SELL ✅1 🛡️" : "SELL ✅1", color.red)
+        else
+            tp1Wins    += 1
+            tp2Wins    += 1
+            netR       += (w1 * tp1Ratio) + (w2 * tp2Ratio) + (w3 * slExitR)
+            archiveLabel(activeLabel, beMoved ? "SELL ✅2 🛡️" : "SELL ✅2", color.red)
+        clearLines()
+        slLine := na, tp1Line := na, tp2Line := na, tp3Line := na
+        pos := 0, tp1Reached := false, tp2Reached := false, beMoved := false, activeLabel := na
+    else if low <= tp3Price
+        totalTrades += 1
+        tp1Wins     += 1
+        tp2Wins     += 1
+        tp3Wins     += 1
+        tp3Hit      := true
+        netR        += (w1 * tp1Ratio) + (w2 * tp2Ratio) + (w3 * tp3Ratio)
+        archiveLabel(activeLabel, "SELL ✅3 🏆", color.red)
+        clearLines()
+        slLine := na, tp1Line := na, tp2Line := na, tp3Line := na
+        pos := 0, tp1Reached := false, tp2Reached := false, beMoved := false, activeLabel := na
+    else
+        if not tp1Reached and low <= tp1Price
+            tp1Reached := true
+            tp1Hit     := true
+            if not na(activeLabel)
+                label.set_text(activeLabel, "⚡ LIVE SELL ✅1")
+        if not tp2Reached and low <= tp2Price
+            tp2Reached := true
+            tp2Hit     := true
+            if not na(activeLabel)
+                label.set_text(activeLabel, "⚡ LIVE SELL ✅2")
+        if useBE and not beMoved and low <= (entryPrice - activeRisk * beTriggerR)
+            beMoved := true
+            slPrice := entryPrice - activeRisk * beBufferR
+
+else
+    // Open new trade if flat
+    if buyCondition and (close - low) > 0
+        activeRisk := close - low
+        pos        := 1
+        entryPrice := close
+        slPrice    := low
+        tp1Price   := close + activeRisk * tp1Ratio
+        tp2Price   := close + activeRisk * tp2Ratio
+        tp3Price   := close + activeRisk * tp3Ratio
+        tp1Reached := false
+        tp2Reached := false
+        beMoved    := false
+        newBuy     := true
+
+        tt = "Surety Score: " + str.tostring(buySurety) + "/4"
+        tt += "\nEntry: " + str.tostring(entryPrice, format.mintick)
+        tt += "\nSL: " + str.tostring(slPrice, format.mintick) + " (-" + str.tostring(activeRisk, "#.##") + " pts)"
+        tt += "\nTP1: " + str.tostring(tp1Price, format.mintick) + " (" + str.tostring(tp1Ratio) + "R)"
+        tt += "\nTP2: " + str.tostring(tp2Price, format.mintick) + " (" + str.tostring(tp2Ratio) + "R)"
+        tt += "\nTP3: " + str.tostring(tp3Price, format.mintick) + " (" + str.tostring(tp3Ratio) + "R)"
+
+        activeLabel := label.new(bar_index, low, "⚡ LIVE BUY (" + str.tostring(buySurety) + "/4)", tooltip=tt, style=label.style_label_up, color=color.green, textcolor=color.white, size=size.normal, yloc=yloc.belowbar)
+
+        slLine  := line.new(bar_index, slPrice,  bar_index + 1, slPrice,  color=color.red, width=2)
+        tp1Line := line.new(bar_index, tp1Price, bar_index + 1, tp1Price, color=color.new(color.teal, 10), width=1, style=line.style_dashed)
+        tp2Line := line.new(bar_index, tp2Price, bar_index + 1, tp2Price, color=color.lime, width=1, style=line.style_dashed)
+        tp3Line := line.new(bar_index, tp3Price, bar_index + 1, tp3Price, color=color.yellow, width=2)
+
+    else if sellCondition and (high - close) > 0
+        activeRisk := high - close
+        pos        := -1
+        entryPrice := close
+        slPrice    := high
+        tp1Price   := close - activeRisk * tp1Ratio
+        tp2Price   := close - activeRisk * tp2Ratio
+        tp3Price   := close - activeRisk * tp3Ratio
+        tp1Reached := false
+        tp2Reached := false
+        beMoved    := false
+        newSell    := true
+
+        tt = "Surety Score: " + str.tostring(sellSurety) + "/4"
+        tt += "\nEntry: " + str.tostring(entryPrice, format.mintick)
+        tt += "\nSL: " + str.tostring(slPrice, format.mintick) + " (-" + str.tostring(activeRisk, "#.##") + " pts)"
+        tt += "\nTP1: " + str.tostring(tp1Price, format.mintick) + " (" + str.tostring(tp1Ratio) + "R)"
+        tt += "\nTP2: " + str.tostring(tp2Price, format.mintick) + " (" + str.tostring(tp2Ratio) + "R)"
+        tt += "\nTP3: " + str.tostring(tp3Price, format.mintick) + " (" + str.tostring(tp3Ratio) + "R)"
+
+        activeLabel := label.new(bar_index, high, "⚡ LIVE SELL (" + str.tostring(sellSurety) + "/4)", tooltip=tt, style=label.style_label_down, color=color.red, textcolor=color.white, size=size.normal, yloc=yloc.abovebar)
+
+        slLine  := line.new(bar_index, slPrice,  bar_index + 1, slPrice,  color=color.red, width=2)
+        tp1Line := line.new(bar_index, tp1Price, bar_index + 1, tp1Price, color=color.new(color.teal, 10), width=1, style=line.style_dashed)
+        tp2Line := line.new(bar_index, tp2Price, bar_index + 1, tp2Price, color=color.lime, width=1, style=line.style_dashed)
+        tp3Line := line.new(bar_index, tp3Price, bar_index + 1, tp3Price, color=color.yellow, width=2)
+
+// --- Keep Active Lines Extended to Current Bar ---
+if pos != 0
+    endBar = barstate.islast ? bar_index + 2 : bar_index
+    if not na(slLine)
+        line.set_x2(slLine, endBar)
+        line.set_y1(slLine, slPrice)
+        line.set_y2(slLine, slPrice)
+    if not na(tp1Line)
+        line.set_x2(tp1Line, endBar)
+    if not na(tp2Line)
+        line.set_x2(tp2Line, endBar)
+    if not na(tp3Line)
+        line.set_x2(tp3Line, endBar)
+
+plot(pos != 0 ? entryPrice : na, color=color.gray, style=plot.style_linebr, linewidth=1, title="Entry Price")
+
+// --- Active Order Pop-up Banner (Bottom Center) ---
+var table popupTable = table.new(position.bottom_center, 7, 2, bgcolor=color.new(#131722, 5), border_width=2, border_color=color.yellow)
+
+if barstate.islast
+    if showPopup and pos != 0
+        isLong    = pos == 1
+        dirText   = isLong ? "⚡ ACTIVE BUY" : "⚡ ACTIVE SELL"
+        dirColor  = isLong ? color.new(color.green, 10) : color.new(color.red, 10)
+        livePts   = isLong ? (close - entryPrice) : (entryPrice - close)
+        liveR     = activeRisk > 0 ? livePts / activeRisk : 0.0
+        pnlColor  = livePts >= 0 ? color.lime : color.red
+        pnlSign   = livePts >= 0 ? "+" : ""
+        slLabel   = beMoved ? "SL (BE 🛡️)" : "Stop Loss"
+        statusTxt = tp2Reached ? "TP2 Hit ✅2" : tp1Reached ? "TP1 Hit ✅1" : "Running..."
+
+        table.cell(popupTable, 0, 0, dirText,    text_color=color.white,  bgcolor=dirColor, text_size=size.small)
+        table.cell(popupTable, 1, 0, "Entry",    text_color=color.silver, text_size=size.tiny)
+        table.cell(popupTable, 2, 0, slLabel,    text_color=color.red,    text_size=size.tiny)
+        table.cell(popupTable, 3, 0, "TP1",      text_color=color.teal,   text_size=size.tiny)
+        table.cell(popupTable, 4, 0, "TP2",      text_color=color.lime,   text_size=size.tiny)
+        table.cell(popupTable, 5, 0, "TP3",      text_color=color.yellow, text_size=size.tiny)
+        table.cell(popupTable, 6, 0, "Live PnL", text_color=color.aqua,   text_size=size.tiny)
+
+        table.cell(popupTable, 0, 1, statusTxt, text_color=color.yellow, text_size=size.tiny)
+        table.cell(popupTable, 1, 1, str.tostring(entryPrice, format.mintick), text_color=color.white,  text_size=size.small)
+        table.cell(popupTable, 2, 1, str.tostring(slPrice, format.mintick),    text_color=color.red,    text_size=size.small)
+        table.cell(popupTable, 3, 1, str.tostring(tp1Price, format.mintick),   text_color=color.teal,   text_size=size.small)
+        table.cell(popupTable, 4, 1, str.tostring(tp2Price, format.mintick),   text_color=color.lime,   text_size=size.small)
+        table.cell(popupTable, 5, 1, str.tostring(tp3Price, format.mintick),   text_color=color.yellow, text_size=size.small)
+        table.cell(popupTable, 6, 1, pnlSign + str.tostring(livePts, "#.##") + " (" + pnlSign + str.tostring(liveR, "#.##") + "R)", text_color=pnlColor, text_size=size.small)
+    else
+        table.clear(popupTable, 0, 0, 6, 1)
+
+// --- Accuracy Dashboard Panel ---
+tablePos = switch tablePosIn
+    "Top Left"     => position.top_left
+    "Bottom Right" => position.bottom_right
+    "Bottom Left"  => position.bottom_left
+    => position.top_right
+
+var table statsTable = table.new(tablePos, 2, 8, bgcolor=color.new(color.black, 15), border_width=1, border_color=color.gray)
+
+if showTable and barstate.islast
+    tp1WinRate = totalTrades > 0 ? (tp1Wins * 100.0) / totalTrades : 0.0
+    tp2WinRate = totalTrades > 0 ? (tp2Wins * 100.0) / totalTrades : 0.0
+    tp3WinRate = totalTrades > 0 ? (tp3Wins * 100.0) / totalTrades : 0.0
+    perfColor  = netR >= 0 ? color.lime : color.red
+
+    table.cell(statsTable, 0, 0, "Metric",            text_color=color.white, bgcolor=color.new(color.blue, 40), text_size=size.small)
+    table.cell(statsTable, 1, 0, "Value",             text_color=color.white, bgcolor=color.new(color.blue, 40), text_size=size.small)
+
+    table.cell(statsTable, 0, 1, "Total Trades",      text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(statsTable, 1, 1, str.tostring(totalTrades), text_color=color.white, text_size=size.small)
+
+    table.cell(statsTable, 0, 2, "TP1 Wins",          text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(statsTable, 1, 2, str.tostring(tp1Wins) + " (" + str.tostring(tp1WinRate, "#.#") + "%)", text_color=color.teal, text_size=size.small)
+
+    table.cell(statsTable, 0, 3, "TP2 Wins",          text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(statsTable, 1, 3, str.tostring(tp2Wins) + " (" + str.tostring(tp2WinRate, "#.#") + "%)", text_color=color.lime, text_size=size.small)
+
+    table.cell(statsTable, 0, 4, "TP3 Wins",          text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(statsTable, 1, 4, str.tostring(tp3Wins) + " (" + str.tostring(tp3WinRate, "#.#") + "%)", text_color=color.yellow, text_size=size.small)
+
+    table.cell(statsTable, 0, 5, "Full Losses (❌)",  text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(statsTable, 1, 5, str.tostring(fullLosses), text_color=color.red, text_size=size.small)
+
+    table.cell(statsTable, 0, 6, "Win Rate (TP1+)",   text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(statsTable, 1, 6, str.tostring(tp1WinRate, "#.##") + "%", text_color=perfColor, text_size=size.small)
+
+    table.cell(statsTable, 0, 7, "Net R (" + splitMode + ")", text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(statsTable, 1, 7, (netR >= 0 ? "+" : "") + str.tostring(netR, "#.#") + "R", text_color=perfColor, text_size=size.small)
+
+// --- Alerts ---
+alertcondition(newBuy,  title="Price Action Buy",  message="BUY on {{ticker}} ({{interval}})")
+alertcondition(newSell, title="Price Action Sell", message="SELL on {{ticker}} ({{interval}})")
+alertcondition(tp1Hit,  title="TP1 Hit",           message="✅1 TP1 Hit on {{ticker}} ({{interval}})")
+alertcondition(tp2Hit,  title="TP2 Hit",           message="✅2 TP2 Hit on {{ticker}} ({{interval}})")
+alertcondition(tp3Hit,  title="TP3 Hit",           message="🏆 TP3 Hit on {{ticker}} ({{interval}})")
+alertcondition(lossHit, title="Stop Loss Hit",     message="❌ SL Hit on {{ticker}} ({{interval}})")
